@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+# rpcd exec plugin for LuCI: TP-Link AP bridge via tplinkrouterc6u.
+# Protocol: <plugin> list | <plugin> call <method>   (JSON params on stdin)
+import fcntl
+import json
+import subprocess
+import sys
+import time
+from urllib.parse import quote
+
+METHODS = {
+    'status': {}, 'details': {}, 'clients': {}, 'wifi': {}, 'reservations': {},
+    'leases': {}, 'forwards': {}, 'vpn': {}, 'access_control': {}, 'isolation': {},
+    'set_wifi': {'band': 'string', 'enable': 'boolean', 'ssid': 'string',
+                 'psk_key': 'string', 'channel': 'string', 'hidden': 'string', 'txpower': 'string'},
+    'reboot': {},
+    'set_access_control': {'enable': 'boolean', 'mode': 'string'},
+    'block_device': {'mac': 'string', 'name': 'string'},
+    'unblock_device': {'mac': 'string'},
+    'set_isolation': {'enable': 'boolean'},
+    'add_reservation': {'mac': 'string', 'ip': 'string', 'comment': 'string', 'enable': 'boolean'},
+    'update_reservation': {'old_mac': 'string', 'mac': 'string', 'ip': 'string',
+                           'comment': 'string', 'enable': 'boolean'},
+    'delete_reservation': {'mac': 'string'},
+    'add_forward': {'name': 'string', 'external_port': 'string', 'internal_port': 'string',
+                    'ip': 'string', 'protocol': 'string', 'enable': 'boolean'},
+    'update_forward': {'name': 'string', 'new_name': 'string', 'external_port': 'string',
+                       'internal_port': 'string', 'ip': 'string', 'protocol': 'string', 'enable': 'boolean'},
+    'delete_forward': {'name': 'string'},
+    'set_dhcp': {'enable': 'boolean'},
+    'set_vpn': {'vpn': 'string', 'enable': 'boolean'},
+    'set_vpn_client': {'enable': 'boolean'},
+    'set_vpn_client_server': {'id': 'string', 'enable': 'boolean'},
+    'set_vpn_client_device': {'mac': 'string', 'enable': 'boolean'},
+    'wan_renew': {'enable': 'boolean'},
+}
+
+
+def uci(key, default=''):
+    p = subprocess.run(['uci', '-q', 'get', 'tplinkap.main.' + key],
+                       capture_output=True, text=True)
+    return p.stdout.strip() or default
+
+
+def nmac(m):
+    return str(m).replace('-', ':').lower()
+
+
+def truthy(v):
+    return v is True or str(v).lower() in ('1', 'true', 'on', 'yes')
+
+
+def optbool(v):
+    return None if v is None or v == '' else truthy(v)
+
+
+def clean_ip(v):
+    # Firmware in AP mode pads absent WAN data with 0.0.0.0 / :: - drop it.
+    s = str(v) if v is not None else ''
+    return None if s in ('', '0.0.0.0', '::', 'None') else s
+
+
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False, default=str))
+    sys.exit(0)
+
+
+def run_call(method, p):
+    # Lazy import: `list` must work even without the library installed.
+    try:
+        from tplinkrouterc6u import TplinkRouterSG, Connection
+        try:
+            from tplinkrouterc6u import VPN
+        except ImportError:
+            VPN = None
+    except Exception as e:
+        emit({'ok': False, 'error': 'library: %s' % e})
+
+    bands = {'2g': Connection.HOST_2G, '5g': Connection.HOST_5G, '6g': Connection.HOST_6G,
+             'guest_2g': Connection.GUEST_2G, 'guest_5g': Connection.GUEST_5G,
+             'guest_6g': Connection.GUEST_6G, 'iot_2g': Connection.IOT_2G,
+             'iot_5g': Connection.IOT_5G, 'iot_6g': Connection.IOT_6G}
+    # Second 5 GHz bands are unknown to the base client - read/write the form directly.
+    raw_forms = {'5g_2': 'wireless_5g_2', 'guest_5g_2': 'guest_5g_2', 'iot_5g_2': 'iot_5g_2'}
+    band_attr = {'2g': 'wifi_2g_enable', '5g': 'wifi_5g_enable', '5g_2': 'wifi_5g_2_enable',
+                 '6g': 'wifi_6g_enable', 'guest_2g': 'guest_2g_enable', 'guest_5g': 'guest_5g_enable',
+                 'guest_5g_2': 'guest_5g_2_enable', 'guest_6g': 'guest_6g_enable',
+                 'iot_2g': 'iot_2g_enable', 'iot_5g': 'iot_5g_enable', 'iot_6g': 'iot_6g_enable'}
+
+    def local_clients():
+        """Clients seen by OpenWrt itself: dnsmasq leases + ARP table."""
+        res, now = {}, time.time()
+        try:
+            with open('/tmp/dhcp.leases') as f:
+                for line in f:
+                    q = line.split()
+                    if len(q) >= 4 and int(q[0]) > now:
+                        mac = nmac(q[1])
+                        res[mac] = {'mac': mac, 'ip': q[2], 'name': '' if q[3] == '*' else q[3]}
+        except Exception:
+            pass
+        lanif = uci('lanif', 'br-lan')
+        try:
+            with open('/proc/net/arp') as f:
+                next(f)
+                for line in f:
+                    q = line.split()
+                    if len(q) >= 6 and q[2] == '0x2' and q[5] == lanif and q[3] != '00:00:00:00:00:00':
+                        mac = nmac(q[3])
+                        if mac not in res:
+                            res[mac] = {'mac': mac, 'ip': q[0], 'name': ''}
+        except Exception:
+            pass
+        return list(res.values())
+
+    def ser_device(d, via='tplink'):
+        return {'mac': nmac(d.macaddr), 'ip': clean_ip(d.ipaddr), 'name': d.hostname or '',
+                'band': getattr(d.type, 'name', str(d.type).replace('Connection.', '')),
+                'via': via, 'signal': d.signal, 'tx': d.tx_rate, 'rx': d.rx_rate,
+                'online': d.online_time, 'active': getattr(d, 'active', True),
+                'down': getattr(d, 'down_speed', None), 'up': getattr(d, 'up_speed', None),
+                'traffic': getattr(d, 'traffic_usage', None),
+                'ap_name': getattr(d, 'ap_name', None), 'ssid': getattr(d, 'ssid', None)}
+
+    # TP-Link allows a single web session - serialize parallel rpcd calls.
+    lock = open('/tmp/tplinkap.lock', 'w')
+    fcntl.flock(lock, fcntl.LOCK_EX)
+
+    r = TplinkRouterSG('http://' + uci('host', '192.168.1.3'), uci('password'),
+                       uci('username', 'admin'), timeout=int(uci('timeout', '15')))
+    try:
+        r.authorize()
+    except Exception as e:
+        emit({'ok': False, 'error': 'authorize: %s' % e})
+
+    try:
+        if method == 'status':
+            st = r.get_status()
+            fw = r.get_firmware()
+            res = {'ok': True, 'model': fw.model, 'hw': fw.hardware_version, 'fw': fw.firmware_version,
+                   'cpu': st.cpu_usage, 'mem': st.mem_usage,
+                   'clients_total': st.clients_total, 'wired_total': st.wired_total,
+                   'wifi_clients_total': st.wifi_clients_total,
+                   'guest_clients_total': st.guest_clients_total,
+                   'iot_clients_total': getattr(st, 'iot_clients_total', None),
+                   'internet_status': getattr(st, 'internet_status', None),
+                   'wan_uptime': getattr(st, 'wan_ipv4_uptime', None),
+                   'wan_ip': clean_ip(st.wan_ipv4_addr), 'lan_ip': clean_ip(st.lan_ipv4_addr),
+                   'wan_mac': st.wan_macaddr, 'lan_mac': st.lan_macaddr,
+                   'conn_type': getattr(st, 'conn_type', None),
+                   'dhcp_enable': getattr(st, 'lan_ipv4_dhcp_enable', None),
+                   'bands': {b: getattr(st, at, None) for b, at in band_attr.items()},
+                   'mlo': {'2g': getattr(st, 'wifi_mlo_2g_enable', None),
+                           '5g': getattr(st, 'wifi_mlo_5g_enable', None),
+                           '6g': getattr(st, 'wifi_mlo_6g_enable', None)},
+                   'devices': [ser_device(d) for d in st.devices]}
+            try:
+                res['ports'] = [{'port': x.port, 'up': x.link_up, 'speed': x.negotiated_speed,
+                                 'duplex': x.negotiated_duplex} for x in r.get_port_status()]
+            except Exception:
+                res['ports'] = []
+            tp = {nmac(d.macaddr) for d in st.devices}
+            res['local_total'] = (sum(1 for c in local_clients() if c['mac'] not in tp)
+                                  if uci('merge_local', '1') == '1' else 0)
+            emit(res)
+
+        elif method == 'clients':
+            st = r.get_status()
+            devs = {nmac(d.macaddr): ser_device(d) for d in st.devices}
+            try:  # mesh: AP name and satellite signal
+                for ap in r.get_mesh_clients():
+                    for c in ap.clients:
+                        k = nmac(c.macaddr)
+                        if k in devs:
+                            devs[k]['ap_name'] = ap.name
+                            if devs[k]['signal'] is None and c.signal is not None:
+                                devs[k]['signal'] = c.signal
+            except Exception:
+                pass
+            added = 0
+            if uci('merge_local', '1') == '1':
+                apip = uci('host', '192.168.1.3')
+                for lc in local_clients():
+                    if lc['mac'] in devs:
+                        if not devs[lc['mac']]['name']:
+                            devs[lc['mac']]['name'] = lc['name']
+                        if not devs[lc['mac']]['ip']:
+                            devs[lc['mac']]['ip'] = lc['ip']
+                    else:
+                        e = {'mac': lc['mac'], 'ip': lc['ip'], 'name': lc['name'], 'band': 'LOCAL',
+                             'via': 'local', 'signal': None, 'tx': None, 'rx': None,
+                             'online': None, 'active': True}
+                        if lc['ip'] == apip:
+                            e['band'] = 'AP'
+                            e['name'] = e['name'] or 'TP-Link AP'
+                        devs[lc['mac']] = e
+                        added += 1
+            ac, blocked = None, []
+            try:
+                s = r.get_access_control()
+                ac = {'enable': s.enable, 'mode': s.mode}
+                blocked = [nmac(b.macaddr) for b in r.get_blocked_devices()]
+            except Exception:
+                pass
+            emit({'ok': True, 'devices': list(devs.values()), 'local_total': added,
+                  'access_control': ac, 'blocked': blocked})
+
+        elif method == 'wifi':
+            res = {'ok': True, 'networks': {}}
+            for band, conn in bands.items():
+                try:
+                    w = r.get_wifi(conn)
+                    res['networks'][band] = {'enable': w.enable, 'ssid': w.ssid, 'hidden': w.hidden,
+                                             'encryption': w.encryption, 'channel': w.channel}
+                except Exception as e:
+                    res['networks'][band] = {'error': str(e)}
+            for band, form in raw_forms.items():
+                try:
+                    data = r.request('admin/wireless?form=' + form, 'operation=read')
+                    g = lambda k: data.get(form + '_' + k, data.get(k))
+                    ch = g('channel')
+                    res['networks'][band] = {'enable': truthy(g('enable')), 'ssid': g('ssid'),
+                                             'hidden': truthy(g('hidden')), 'encryption': g('encryption'),
+                                             'channel': int(ch) if str(ch).isdigit() else ch}
+                except Exception as e:
+                    res['networks'][band] = {'error': str(e)}
+            emit(res)
+
+        elif method == 'details':
+            res = {'ok': True, 'ipv4': None, 'ipv6': None, 'mesh': []}
+            try:
+                s4 = r.get_ipv4_status()
+                res['ipv4'] = {'wan_macaddr': s4.wan_macaddr,
+                               'wan_ipv4_ipaddr': clean_ip(s4.wan_ipv4_ipaddr),
+                               'wan_ipv4_gateway': clean_ip(s4.wan_ipv4_gateway),
+                               'wan_ipv4_conntype': s4.wan_ipv4_conntype or None,
+                               'wan_ipv4_netmask': clean_ip(s4.wan_ipv4_netmask),
+                               'wan_ipv4_pridns': clean_ip(s4.wan_ipv4_pridns),
+                               'wan_ipv4_snddns': clean_ip(s4.wan_ipv4_snddns),
+                               'lan_macaddr': s4.lan_macaddr,
+                               'lan_ipv4_ipaddr': clean_ip(s4.lan_ipv4_ipaddr),
+                               'lan_ipv4_netmask': clean_ip(s4.lan_ipv4_netmask),
+                               'lan_ipv4_dhcp_enable': s4.lan_ipv4_dhcp_enable}
+            except Exception:
+                pass
+            try:
+                s6 = r.get_ipv6_status()
+                res['ipv6'] = {'enabled': s6.wan_ipv6_enabled, 'status': s6.wan_ipv6_conn_status or None,
+                               'conntype': s6.wan_ipv6_conntype or None, 'addr': clean_ip(s6.wan_ipv6_addr),
+                               'gateway': clean_ip(s6.wan_ipv6_gateway), 'prefix': clean_ip(s6.ipv6_site_prefix)}
+            except Exception:
+                pass
+            try:
+                res['mesh'] = [{'name': n.name, 'model': n.model, 'role': n.role,
+                                'mac': nmac(n.macaddr) if n.macaddr else None, 'ip': clean_ip(n.ipaddr),
+                                'clients': n.client_num, 'status': n.status,
+                                'signal_level': n.signal_level} for n in r.get_mesh_nodes()]
+            except Exception:
+                pass
+            emit(res)
+
+        elif method == 'reservations':
+            try:
+                info = r.get_ipv4_reservations_info()
+                rows, max_rules = info.reservations, info.max_rules
+            except (AttributeError, NotImplementedError):
+                rows, max_rules = r.get_ipv4_reservations(), None
+            emit({'ok': True, 'max_rules': max_rules,
+                  'reservations': [{'mac': nmac(x.macaddr), 'ip': x.ipaddr,
+                                    'name': x.hostname, 'enable': x.enabled} for x in rows]})
+
+        elif method == 'leases':
+            emit({'ok': True, 'leases': [{'mac': nmac(x.macaddr), 'ip': x.ipaddr,
+                                          'name': x.hostname, 'lease_time': x.lease_time}
+                                         for x in r.get_ipv4_dhcp_leases()]})
+
+        elif method == 'forwards':
+            emit({'ok': True, 'forwards': [{'name': x.name, 'ip': x.ipaddr,
+                                            'external_port': x.external_port, 'internal_port': x.internal_port,
+                                            'protocol': x.protocol, 'enable': x.enabled}
+                                           for x in r.get_ipv4_port_forwards()]})
+
+        elif method == 'access_control':
+            s = r.get_access_control()
+            emit({'ok': True, 'enable': s.enable, 'mode': s.mode,
+                  'blocked': [{'mac': nmac(b.macaddr), 'name': b.hostname} for b in r.get_blocked_devices()]})
+
+        elif method == 'isolation':
+            s = r.get_device_isolation()
+            emit({'ok': True, 'enable': s.enable,
+                  'devices': [{'mac': nmac(d.macaddr), 'name': d.hostname, 'online': d.online}
+                              for d in s.devices]})
+
+        elif method == 'vpn':
+            res = {'ok': True, 'server': None, 'client': None}
+            try:
+                v = r.get_vpn_status()
+                res['server'] = {'openvpn': v.openvpn_enable, 'pptp': v.pptpvpn_enable,
+                                 'openvpn_clients': v.openvpn_clients_total,
+                                 'pptp_clients': v.pptpvpn_clients_total}
+            except Exception:
+                pass
+            try:
+                c = r.get_vpn_client_status()
+                res['client'] = {'enabled': c.enabled,
+                                 'servers': [{'id': s.id, 'name': s.name,
+                                              'protocol': getattr(s.protocol, 'value', str(s.protocol)),
+                                              'active': s.active, 'status': s.status} for s in c.servers],
+                                 'devices': [{'mac': nmac(d.macaddr), 'name': d.name, 'enable': d.enabled}
+                                             for d in c.devices]}
+            except Exception:
+                pass
+            emit(res)
+
+        elif method == 'set_wifi':
+            band = p.get('band')
+            if band not in bands and band not in raw_forms:
+                emit({'ok': False, 'error': 'unknown band: %s' % band})
+            enable = optbool(p.get('enable'))
+            ssid = p.get('ssid') or None
+            psk = p.get('psk_key') or None
+            channel = p.get('channel')
+            channel = None if channel in (None, '') else str(channel)
+            hidden = p.get('hidden')
+            txpower = p.get('txpower') or None
+            if enable is None and not any((ssid, psk, channel, hidden, txpower)):
+                emit({'ok': False, 'error': 'nothing to set'})
+            if band in raw_forms:
+                form = raw_forms[band]
+                fields = {}
+                if enable is not None: fields['enable'] = 'on' if enable else 'off'
+                if ssid is not None: fields['ssid'] = quote(ssid, safe='')
+                if psk is not None: fields['psk_key'] = quote(psk, safe='')
+                if channel is not None: fields['channel'] = channel
+                if hidden is not None: fields['hidden'] = 'on' if truthy(hidden) else 'off'
+                if txpower is not None: fields['txpower'] = txpower
+                only_enable = list(fields) == ['enable']
+                parts = ['operation=write']
+                for k, v in fields.items():
+                    parts.append((k if only_enable else form + '_' + k) + '=' + str(v))
+                if only_enable:
+                    parts.append('disabled_all=' + ('off' if enable else 'on'))
+                r.request('admin/wireless?form=' + form, '&'.join(parts))
+            else:
+                kw = {}
+                if enable is not None: kw['enable'] = enable
+                if ssid is not None: kw['ssid'] = quote(ssid, safe='')
+                if psk is not None: kw['psk_key'] = quote(psk, safe='')
+                if channel is not None: kw['channel'] = int(channel) if channel.isdigit() else channel
+                if hidden is not None: kw['hidden'] = 'on' if truthy(hidden) else 'off'
+                if txpower is not None: kw['txpower'] = txpower
+                r.set_wifi(bands[band], **kw)
+            emit({'ok': True})
+
+        elif method == 'reboot':
+            r.reboot(); emit({'ok': True})
+        elif method == 'set_access_control':
+            r.set_access_control(enable=optbool(p.get('enable')), mode=p.get('mode') or None)
+            emit({'ok': True})
+        elif method == 'block_device':
+            r.block_device(p.get('mac', ''), p.get('name', '')); emit({'ok': True})
+        elif method == 'unblock_device':
+            r.unblock_device(p.get('mac', '')); emit({'ok': True})
+        elif method == 'set_isolation':
+            r.set_device_isolation(truthy(p.get('enable'))); emit({'ok': True})
+        elif method == 'add_reservation':
+            en = p.get('enable')
+            r.add_ipv4_reservation(p.get('mac', ''), p.get('ip', ''), p.get('comment', '') or '',
+                                   True if en is None else truthy(en))
+            emit({'ok': True})
+        elif method == 'update_reservation':
+            kw = {}
+            for k, lib in (('mac', 'macaddr'), ('ip', 'ipaddr'), ('comment', 'comment')):
+                if p.get(k): kw[lib] = p[k]
+            if p.get('enable') is not None: kw['enable'] = truthy(p['enable'])
+            x = r.update_ipv4_reservation(p.get('old_mac', ''), **kw)
+            emit({'ok': True, 'mac': nmac(x.macaddr), 'ip': x.ipaddr})
+        elif method == 'delete_reservation':
+            r.delete_ipv4_reservation(p.get('mac', '')); emit({'ok': True})
+        elif method == 'add_forward':
+            en = p.get('enable')
+            r.add_ipv4_port_forward(p.get('name', ''), p.get('external_port', ''),
+                                    p.get('internal_port', ''), p.get('ip', ''),
+                                    p.get('protocol') or 'TCP', True if en is None else truthy(en))
+            emit({'ok': True})
+        elif method == 'update_forward':
+            kw = {}
+            for k, lib in (('new_name', 'new_name'), ('external_port', 'external_port'),
+                           ('internal_port', 'internal_port'), ('ip', 'ipaddr'), ('protocol', 'protocol')):
+                if p.get(k): kw[lib] = p[k]
+            if p.get('enable') is not None: kw['enable'] = truthy(p['enable'])
+            r.update_ipv4_port_forward(p.get('name', ''), **kw); emit({'ok': True})
+        elif method == 'delete_forward':
+            r.delete_ipv4_port_forward(p.get('name', '')); emit({'ok': True})
+        elif method == 'set_dhcp':
+            r.set_ipv4_dhcps(truthy(p.get('enable'))); emit({'ok': True})
+        elif method == 'set_vpn':
+            if VPN is None:
+                emit({'ok': False, 'error': 'VPN enum missing in installed library'})
+            r.set_vpn(VPN.OPEN_VPN if p.get('vpn') == 'openvpn' else VPN.PPTP_VPN,
+                      truthy(p.get('enable')))
+            emit({'ok': True})
+        elif method == 'set_vpn_client':
+            r.set_vpn_client(truthy(p.get('enable'))); emit({'ok': True})
+        elif method == 'set_vpn_client_server':
+            r.set_vpn_client_server(p.get('id', ''), truthy(p.get('enable'))); emit({'ok': True})
+        elif method == 'set_vpn_client_device':
+            r.set_vpn_client_device(p.get('mac', ''), truthy(p.get('enable'))); emit({'ok': True})
+        elif method == 'wan_renew':
+            r.set_ewan_connect(truthy(p.get('enable'))); emit({'ok': True})
+        else:
+            emit({'ok': False, 'error': 'unknown method'})
+    except SystemExit:
+        raise
+    except Exception as e:
+        emit({'ok': False, 'error': str(e)})
+    finally:
+        try: r.logout()
+        except Exception: pass
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv:
+        sys.exit(1)
+    if argv[0] == 'list':
+        emit(METHODS)
+    if argv[0] != 'call' or len(argv) < 2:
+        sys.exit(1)
+    method = argv[1]
+    if method not in METHODS:
+        emit({'ok': False, 'error': 'unknown method'})
+    try:
+        raw = sys.stdin.read()
+        p = json.loads(raw) if raw.strip() else {}
+        if not isinstance(p, dict):
+            p = {}
+    except Exception:
+        p = {}
+    run_call(method, p)
+
+
+if __name__ == '__main__':
+    main()
