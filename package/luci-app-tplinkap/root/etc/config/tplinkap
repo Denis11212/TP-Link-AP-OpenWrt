@@ -1,0 +1,8 @@
+config tplinkap 'main'
+	option host ''
+	option username 'admin'
+	option password ''
+	option timeout '15'
+	option refresh '30'
+	option merge_local '1'
+	option lanif 'br-lan'
