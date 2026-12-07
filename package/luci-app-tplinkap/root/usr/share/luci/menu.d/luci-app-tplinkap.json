@@ -1,0 +1,7 @@
+{
+	"admin/services/tplinkap": {
+		"title": "TP-Link AP",
+		"action": { "type": "view", "path": "tplinkap" },
+		"depends": { "acl": ["luci-app-tplinkap"], "uci": { "tplinkap": true } }
+	}
+}
