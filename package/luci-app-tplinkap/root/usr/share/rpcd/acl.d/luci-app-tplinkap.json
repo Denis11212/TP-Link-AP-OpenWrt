@@ -1,0 +1,13 @@
+{
+	"luci-app-tplinkap": {
+		"description": "TP-Link AP monitoring and control",
+		"read": {
+			"uci": ["tplinkap"],
+			"ubus": { "tplinkap": ["status", "details", "clients", "wifi", "reservations", "leases", "forwards", "vpn", "access_control", "isolation"] }
+		},
+		"write": {
+			"uci": ["tplinkap"],
+			"ubus": { "tplinkap": ["set_wifi", "reboot", "set_access_control", "block_device", "unblock_device", "set_isolation", "add_reservation", "update_reservation", "delete_reservation", "add_forward", "update_forward", "delete_forward", "set_dhcp", "set_vpn", "set_vpn_client", "set_vpn_client_server", "set_vpn_client_device", "wan_renew"] }
+		}
+	}
+}
