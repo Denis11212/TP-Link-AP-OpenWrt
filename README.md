@@ -4,6 +4,18 @@
 
 Проект учебный, цель — довести до состояния, когда не стыдно отправить в официальный репозиторий OpenWrt.
 
+# Установка
+```ash
+opkg update
+opkg install tplinkap_0.1-r1_all-owrt24.10.8-all.ipk
+opkg install luci-app-tplinkap_0.1-r1_all-owrt24.10.8-all.ipk
+opkg install luci-i18n-tplinkap-ru_0_all-owrt24.10.8-all.ipk
+
+# Позже, далее нужно будет интегрировать в исходники.
+opkg install python3-pip
+pip3 install tplinkrouterc6u
+```
+
 ## Возможности
 - Обзор: модель, прошивка, CPU/RAM, порты, диапазоны, клиенты TP-Link (Wi-Fi + Ethernet)
 - Wi-Fi: SSID/канал/шифрование, включение диапазонов, редактирование SSID/пароля/канала
