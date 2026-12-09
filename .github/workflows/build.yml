@@ -1,0 +1,235 @@
+name: Build packages
+
+run-name: "Build ${{ inputs.pkg_version || github.ref_name }} (OpenWrt ${{ inputs.openwrt_version || 'both' }})"
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+    tags:
+      - 'v*'
+      - '[0-9]*'
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: 'both = ipk(24.10.8) + apk(25.12.6); или одна: 23.05.6, 24.10.8, 25.12.6, snapshot'
+        required: true
+        default: 'both'
+        type: string
+      pkg_version:
+        description: 'Версия пакета (цифры/точки). Пусто = из Makefile или тега (v0.2 -> 0.2)'
+        required: false
+        default: ''
+        type: string
+      pkg_release:
+        description: 'PKG_RELEASE — ревизия упаковки. Пусто = из Makefile'
+        required: false
+        default: ''
+        type: string
+      build_luci:
+        description: 'Собирать luci-app-tplinkap + перевод (выключите для теста только базового пакета)'
+        required: false
+        default: true
+        type: boolean
+      skip_release:
+        description: 'Не публиковать релиз, даже если запуск с тега'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+      pkg_version: ${{ steps.ver.outputs.pkg_version }}
+      pkg_release: ${{ steps.ver.outputs.pkg_release }}
+      build_luci: ${{ steps.ver.outputs.build_luci }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Resolve package version
+        id: ver
+        env:
+          IN_VER: ${{ inputs.pkg_version }}
+          IN_REL: ${{ inputs.pkg_release }}
+          IN_LUCI: ${{ inputs.build_luci }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          MK=package/tplinkap/Makefile
+          getvar() { grep -E "^$1[[:space:]]*[:?]?=" "$MK" | head -n1 | sed 's/.*=[[:space:]]*//'; }
+
+          VER="$IN_VER"
+          if [ -z "$VER" ]; then
+            case "$REF" in
+              refs/tags/*) VER="${REF_NAME#v}" ;;
+              *)           VER="$(getvar PKG_VERSION)" ;;
+            esac
+          fi
+          case "$VER" in ''|*[!0-9.]*) echo "::error::Версия должна быть числовой: '$VER'"; exit 1 ;; esac
+
+          REL="${IN_REL:-$(getvar PKG_RELEASE)}"
+          case "$REL" in ''|*[!0-9]*) echo "::error::PKG_RELEASE должен быть числом: '$REL'"; exit 1 ;; esac
+
+          {
+            echo "pkg_version=$VER"
+            echo "pkg_release=$REL"
+            echo "build_luci=${IN_LUCI:-true}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Пакет: ${VER}-r${REL} (luci=${IN_LUCI:-true})"
+
+      - name: Generate matrix
+        id: gen
+        env:
+          OWRT_INPUT: ${{ inputs.openwrt_version || 'both' }}
+        run: |
+          set -eu
+          case "$OWRT_INPUT" in
+            both) VERSIONS="24.10.8 25.12.6" ;;
+            *)    VERSIONS="$OWRT_INPUT" ;;
+          esac
+          for v in $VERSIONS; do
+            case "$v" in
+              *[!0-9a-z.-]*) echo "::error::Подозрительная версия OpenWrt: $v"; exit 1 ;;
+            esac
+          done
+          JSON='{"include":['
+          first=1
+          for v in $VERSIONS; do
+            [ "$first" -eq 1 ] || JSON="$JSON,"
+            first=0
+            JSON="$JSON{\"owrt\":\"$v\"}"
+          done
+          JSON="$JSON]}"
+          echo "matrix=$JSON" >> "$GITHUB_OUTPUT"
+          echo "Матрица: $JSON"
+
+  build:
+    needs: setup
+    runs-on: ubuntu-latest
+    env:
+      PKG_VER: ${{ needs.setup.outputs.pkg_version }}
+      PKG_REL: ${{ needs.setup.outputs.pkg_release }}
+      BUILD_LUCI: ${{ needs.setup.outputs.build_luci }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git python3 python3-setuptools rsync wget file zstd
+
+      - name: Download SDK
+        run: |
+          set -eu
+          VER="${{ matrix.owrt }}"
+          TARGET="x86/64"
+          if [ "$VER" = "snapshot" ]; then
+            BASE_URL="https://downloads.openwrt.org/snapshots/targets/${TARGET}"
+          else
+            BASE_URL="https://downloads.openwrt.org/releases/${VER}/targets/${TARGET}"
+          fi
+          curl -fsSL "${BASE_URL}/sha256sums" -o sha256sums
+          SDK_FILE="$(grep -oE 'openwrt-sdk-[^[:space:]]+Linux-x86_64\.tar\.(zst|xz)' sha256sums | head -n1)"
+          [ -z "$SDK_FILE" ] && { echo "::error::SDK не найден в ${BASE_URL}"; exit 1; }
+          echo "Выбран SDK: ${SDK_FILE}"
+          curl -fL --retry 3 -O "${BASE_URL}/${SDK_FILE}"
+          grep -F "${SDK_FILE}" sha256sums | sha256sum -c -
+          tar -xf "${SDK_FILE}"
+          echo "SDK_DIR=${SDK_FILE%.tar.*}" >> "$GITHUB_ENV"
+
+      - name: Build packages
+        run: |
+          set -eu
+          cd "${SDK_DIR}"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          cp -r ../package/tplinkap package/
+          if [ "$BUILD_LUCI" = "true" ]; then
+            cp -r ../package/luci-app-tplinkap package/
+          fi
+
+          sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${PKG_VER}/" package/tplinkap/Makefile
+          sed -i "s/^PKG_RELEASE:=.*/PKG_RELEASE:=${PKG_REL}/" package/tplinkap/Makefile
+          if [ "$BUILD_LUCI" = "true" ]; then
+            sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${PKG_VER}/" package/luci-app-tplinkap/Makefile
+            sed -i "s/^PKG_RELEASE:=.*/PKG_RELEASE:=${PKG_REL}/" package/luci-app-tplinkap/Makefile
+          fi
+
+          {
+            echo "CONFIG_PACKAGE_tplinkap=m"
+            if [ "$BUILD_LUCI" = "true" ]; then
+              echo "CONFIG_PACKAGE_luci-app-tplinkap=m"
+              echo "CONFIG_LUCI_LANG_ru=y"
+              echo "CONFIG_PACKAGE_luci-i18n-tplinkap-ru=m"
+            fi
+          } >> .config
+
+          make defconfig
+          make -j"$(nproc)" package/tplinkap/compile V=s
+          if [ "$BUILD_LUCI" = "true" ]; then
+            make -j"$(nproc)" package/luci-app-tplinkap/compile V=s
+          fi
+
+          echo "=== Build artifacts ==="
+          mkdir -p ../pkg-out
+          find bin/packages -type f \( -name '*.ipk' -o -name '*.apk' \) \
+            \( -name 'tplinkap[_-]*' \
+               -o -name 'luci-app-tplinkap[_-]*' \
+               -o -name 'luci-i18n-tplinkap-*' \) \
+            -exec cp -v {} ../pkg-out/ \;
+          (
+            cd ../pkg-out
+            for f in *; do
+              mv -v "$f" "${f%.*}-owrt${{ matrix.owrt }}-all.${f##*.}"
+            done
+          )
+          ls -lh ../pkg-out
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: tplinkap-${{ needs.setup.outputs.pkg_version }}-owrt${{ matrix.owrt }}
+          if-no-files-found: error
+          path: pkg-out/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/') && !inputs.skip_release
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Prepare release files
+        run: |
+          mkdir -p release
+          find artifacts \( -name '*.ipk' -o -name '*.apk' \) | sort -u | while read -r f; do cp -v "$f" release/; done
+          ls -lh release/
+      - name: Create or Update Release
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release/* --clobber
+          else
+            gh release create "$TAG_NAME" --title "TP-Link AP $TAG_NAME" --generate-notes release/*
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
